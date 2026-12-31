@@ -1,11 +1,19 @@
-// P0 GOLDEN: lock buildUrl + buildHeaders cho mọi provider trên code CŨ.
-// Sinh snapshot lần đầu (baseline) → sau refactor chạy lại phải khớp y hệt.
-// Mock proxyFetch + uuid-heavy executors KHÔNG cần ở đây vì chỉ gọi buildUrl/buildHeaders (pure).
+// P0 GOLDEN: lock buildUrl + buildHeaders for every provider on the OLD code.
+// Generate the snapshot once (baseline) → after the refactor, re-running must match exactly.
+// Mocking proxyFetch + uuid-heavy executors is NOT needed here because only buildUrl/buildHeaders (pure) are called.
+import fs from "fs";
 import { describe, it, expect } from "vitest";
 import { PROVIDERS } from "../../open-sse/config/providers.js";
 import { DefaultExecutor } from "../../open-sse/executors/default.js";
 
-// Credentials mẫu cố định (deterministic) — KHÔNG dùng Date.now/random.
+// The app version is baked into some product headers (kimi X-Msh-Version) and
+// changes on every release — normalise it so a version bump is not a golden diff.
+const APP_VERSION = JSON.parse(
+  fs.readFileSync(new URL("../../package.json", import.meta.url), "utf8"),
+).version;
+const APP_VERSION_RE = new RegExp(`(?<![\\w.])${APP_VERSION.replace(/\./g, "\\.")}(?![\\w.])`, "g");
+
+// Fixed (deterministic) sample credentials — do NOT use Date.now/random.
 const API_KEY_CRED = { apiKey: "sk-test-APIKEY", providerSpecificData: {} };
 const OAUTH_CRED = { accessToken: "tok-test-ACCESS", providerSpecificData: {} };
 const SPECIAL_CRED = {
@@ -14,8 +22,8 @@ const SPECIAL_CRED = {
   providerSpecificData: { accountId: "ACC123", region: "sgp", baseUrl: "https://custom.example.com/v1", orgId: "ORG9" },
 };
 
-// Provider cần executor riêng (buildUrl/buildHeaders không nằm ở DefaultExecutor) → bỏ qua ở golden này.
-// Chúng được lock riêng ở 11-provider edge tests / unit test chuyên biệt.
+// Providers that need their own executor (buildUrl/buildHeaders not in DefaultExecutor) → skipped in this golden.
+// They are locked separately in the 11-provider edge tests / dedicated unit tests.
 const SPECIALIZED = new Set([
   "antigravity", "azure", "gemini-cli", "github", "iflow", "qoder", "kiro",
   "codex", "cursor", "vertex", "vertex-partner", "opencode",
@@ -23,14 +31,38 @@ const SPECIALIZED = new Set([
   "xiaomi-tokenplan", "mimo-free",
 ]);
 
-// Sanitize header: khử token + field thời gian động (kimi X-Msh-Device-Id) để snapshot ổn định.
+// Per-process / per-request values that change on every call: kimi's random
+// device name, minimax's session UUID, and the CodeBuddy conversation /
+// request identifiers (randomUUID() per request in HEADER_HOOKS.codebuddyHeaders,
+// default.js). Left un-normalized they made the codebuddy-cn / codebuddy-intl
+// golden snapshots fail on every run.
+const VOLATILE_HEADERS = new Set([
+  "x-msh-device-name",
+  "x-mavis-session-id",
+  "x-request-id",
+  "x-conversation-id",
+  "x-conversation-request-id",
+  "x-conversation-message-id",
+]);
+
+// Machine-derived values: OS/arch (kimi device model) and local timezone
+// (minimax session offset). Normalised so the snapshot is portable.
+const PLATFORM_HEADERS = new Set(["x-msh-device-model"]);
+const MACHINE_HEADERS = { "x-mavis-timezone-offset": "<TZ_OFFSET>" };
+
+// Sanitize headers: strip tokens + dynamic time fields (kimi X-Msh-Device-Id) so snapshots stay stable.
 function sanitize(headers) {
   const out = {};
   for (const [k, v] of Object.entries(headers)) {
+    const lower = k.toLowerCase();
+    if (VOLATILE_HEADERS.has(lower)) { out[k] = "<VOLATILE>"; continue; }
+    if (PLATFORM_HEADERS.has(lower)) { out[k] = "<PLATFORM>"; continue; }
+    if (MACHINE_HEADERS[lower]) { out[k] = MACHINE_HEADERS[lower]; continue; }
     out[k] = typeof v === "string"
       ? v.replace(/Bearer .+/, "Bearer <TOK>")
           .replace(/sk-test-APIKEY|tok-test-ACCESS/g, "<CRED>")
           .replace(/kimi-\d{10,}/g, "kimi-<TS>")
+          .replace(APP_VERSION_RE, "<APP_VERSION>")
       : v;
   }
   return out;

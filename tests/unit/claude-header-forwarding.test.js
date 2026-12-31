@@ -10,6 +10,8 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
+const originalFetch = globalThis.fetch;
+
 // ─── DefaultExecutor.buildHeaders() ──────────────────────────────────────────
 
 describe("DefaultExecutor.buildHeaders() — claude provider", () => {
@@ -29,7 +31,7 @@ describe("DefaultExecutor.buildHeaders() — claude provider", () => {
       headers["Anthropic-Version"] === "2023-06-01" ||
       headers["anthropic-version"] === "2023-06-01";
     expect(hasVersion).toBe(true);
-    expect(headers["User-Agent"]).toBe("claude-cli/2.1.258 (external, sdk-cli)");
+    expect(headers["User-Agent"]).toBe("claude-cli/2.1.337 (external, cli)");
   });
 
   it("includes heavy-agent beta flags for claude-opus-5", () => {
@@ -94,6 +96,38 @@ describe("DefaultExecutor.buildHeaders() — claude provider", () => {
   it("does not throw when no model is given", () => {
     const executor = new DefaultExecutor("claude");
     expect(() => executor.buildHeaders({ apiKey: "sk" }, false)).not.toThrow();
+  });
+
+  it("sets x-claude-code-session-id from metadata.user_id on Claude OAuth", () => {
+    const executor = new DefaultExecutor("claude");
+    const headers = executor.buildHeaders(
+      { accessToken: "sk-ant-oat-test-token" },
+      true,
+      undefined,
+      "claude-opus-5",
+      {
+        metadata: {
+          user_id: '{"device_id":"d","account_uuid":"a","session_id":"sess-abc"}',
+        },
+      }
+    );
+    expect(headers["x-claude-code-session-id"]).toBe("sess-abc");
+  });
+
+  it("omits x-claude-code-session-id for non-OAuth API keys", () => {
+    const executor = new DefaultExecutor("claude");
+    const headers = executor.buildHeaders(
+      { apiKey: "sk-ant-api03-xxx" },
+      true,
+      undefined,
+      "claude-opus-5",
+      {
+        metadata: {
+          user_id: '{"device_id":"d","account_uuid":"a","session_id":"sess-abc"}',
+        },
+      }
+    );
+    expect(headers["x-claude-code-session-id"]).toBeUndefined();
   });
 });
 
@@ -234,24 +268,28 @@ describe("DefaultExecutor.buildHeaders() — anthropic-compatible stripping", ()
 describe("proxyAwareFetch — api.anthropic.com routing", () => {
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.doUnmock("undici");
+    vi.doUnmock("got-scraping");
+    globalThis.fetch = originalFetch;
   });
 
-  it("routes api.anthropic.com to gotScraping (non-streaming) and returns ok response", async () => {
-    // Mock got-scraping before module load
-    vi.doMock("got-scraping", () => {
-      const mockGotScraping = vi.fn().mockResolvedValue({
-        statusCode: 200,
-        statusMessage: "OK",
-        headers: { "content-type": "application/json" },
-        rawBody: Buffer.from(JSON.stringify({ id: "msg_test" })),
-      });
-      mockGotScraping.stream = vi.fn();
-      return { gotScraping: mockGotScraping };
-    });
+  // JA3 spoofing through got-scraping is intentionally disabled in proxyFetch
+  // ("not in use", kept commented for a future re-enable), so a non-streaming
+  // api.anthropic.com request must go straight through undici fetch.
+  it("sends a non-streaming api.anthropic.com request through undici fetch", async () => {
+    const gotScrapingMock = vi.fn();
+    vi.doMock("got-scraping", () => ({ gotScraping: gotScrapingMock }));
+
+    const nativeFetch = vi.fn().mockResolvedValue(
+      Response.json({ id: "msg_test" }),
+    );
+    vi.doMock("undici", async () => ({
+      ...await vi.importActual("undici"),
+      fetch: nativeFetch,
+    }));
 
     vi.resetModules();
     const { proxyAwareFetch } = await import("open-sse/utils/proxyFetch.js");
-    const { gotScraping } = await import("got-scraping");
 
     const res = await proxyAwareFetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
@@ -260,7 +298,9 @@ describe("proxyAwareFetch — api.anthropic.com routing", () => {
       body: JSON.stringify({ model: "claude-3-5-sonnet-20241022", messages: [] }),
     });
 
-    expect(gotScraping).toHaveBeenCalledOnce();
+    expect(gotScrapingMock).not.toHaveBeenCalled();
+    expect(nativeFetch).toHaveBeenCalledOnce();
+    expect(String(nativeFetch.mock.calls[0][0])).toBe("https://api.anthropic.com/v1/messages");
     expect(res.ok).toBe(true);
     expect(res.status).toBe(200);
     const data = await res.json();
@@ -274,8 +314,7 @@ describe("proxyAwareFetch — api.anthropic.com routing", () => {
       return { gotScraping: fn };
     });
 
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = vi.fn().mockResolvedValue({
+    const nativeFetch = vi.fn().mockResolvedValue({
       ok: true,
       status: 200,
       statusText: "OK",
@@ -284,6 +323,10 @@ describe("proxyAwareFetch — api.anthropic.com routing", () => {
       text: async () => "{}",
       json: async () => ({}),
     });
+    vi.doMock("undici", async () => ({
+      ...await vi.importActual("undici"),
+      fetch: nativeFetch,
+    }));
 
     vi.resetModules();
     const { proxyAwareFetch } = await import("open-sse/utils/proxyFetch.js");
@@ -295,14 +338,13 @@ describe("proxyAwareFetch — api.anthropic.com routing", () => {
     });
 
     expect(res.ok).toBe(true);
-    globalThis.fetch = originalFetch;
   });
 
   it("does NOT route non-Anthropic hosts through gotScraping", async () => {
     const gotScrapingMock = vi.fn();
     vi.doMock("got-scraping", () => ({ gotScraping: gotScrapingMock }));
 
-    globalThis.fetch = vi.fn().mockResolvedValue({
+    const nativeFetch = vi.fn().mockResolvedValue({
       ok: true,
       status: 200,
       statusText: "OK",
@@ -311,6 +353,10 @@ describe("proxyAwareFetch — api.anthropic.com routing", () => {
       text: async () => "{}",
       json: async () => ({}),
     });
+    vi.doMock("undici", async () => ({
+      ...await vi.importActual("undici"),
+      fetch: nativeFetch,
+    }));
 
     vi.resetModules();
     const { proxyAwareFetch } = await import("open-sse/utils/proxyFetch.js");
@@ -322,5 +368,6 @@ describe("proxyAwareFetch — api.anthropic.com routing", () => {
     });
 
     expect(gotScrapingMock).not.toHaveBeenCalled();
+    expect(nativeFetch).toHaveBeenCalledOnce();
   });
 });

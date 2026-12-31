@@ -6,10 +6,13 @@ import { extractCodexAccountInfo, fetchKiroProfileArn, extractEmailFromAccessTok
 
 import claude from "./claude.js";
 import codex from "./codex.js";
+import chatgpt from "./chatgpt.js";
 import xai from "./xai.js";
 import grokCli from "./grok-cli.js";
+import muse from "./muse.js";
 import geminiCli from "./gemini-cli.js";
 import antigravity from "./antigravity.js";
+import googleAiPlan from "./google-ai-plan.js";
 import iflow from "./iflow.js";
 import qoder from "./qoder.js";
 import qoderCn from "./qoder-cn.js";
@@ -28,15 +31,24 @@ import kimchi from "./kimchi.js";
 import trae from "./trae.js";
 import windsurf from "./windsurf.js";
 import zed from "./zed.js";
+import glm from "./glm.js";
+import minimaxCode from "./minimax-code.js";
+import minimaxCodeGlobal from "./minimax-code-global.js";
+import nous from "./nous.js";
+import opencodeConsole from "./opencode-console.js";
+import opendesign from "./opendesign.js";
 
 // Provider configurations
 const PROVIDERS = {
   claude,
   codex,
+  chatgpt,
   xai,
   "grok-cli": grokCli,
+  muse,
   "gemini-cli": geminiCli,
   antigravity,
+  "google-ai-plan": googleAiPlan,
   iflow,
   qoder,
   "qoder-cn": qoderCn,
@@ -55,6 +67,14 @@ const PROVIDERS = {
   trae,
   windsurf,
   zed,
+  glm,
+  "minimax-code": minimaxCode,
+  "minimax-code-global": minimaxCodeGlobal,
+  nous,
+  // Go and Zen bill through the same OpenCode Console account.
+  "opencode-go": opencodeConsole,
+  "opencode-zen": opencodeConsole,
+  "opendesign-go": opendesign,
 };
 
 export { PROVIDERS };
@@ -121,6 +141,8 @@ export async function generateAuthData(providerName, redirectUri, meta) {
     // (exchangeTokens re-runs prepareConfig, which would otherwise mint a
     // different one). Absent for every other provider — purely additive.
     ...(config.systemId ? { systemId: config.systemId } : {}),
+    // ChatGPT: the nonce binds the ID token to this attempt.
+    ...(config.nonce ? { nonce: config.nonce } : {}),
   };
 }
 
@@ -161,22 +183,33 @@ export async function requestDeviceCode(providerName, codeChallenge, options) {
  * @param {string} deviceCode - Device code from requestDeviceCode
  * @param {string} codeVerifier - PKCE code verifier (optional for some providers)
  * @param {object} extraData - Extra data from device code response (e.g. clientId/clientSecret for Kiro)
+ * @param {object} [options] - Extra options (e.g. { proxyPoolId } to route via a proxy pool)
  */
-export async function pollForToken(providerName, deviceCode, codeVerifier, extraData) {
+export async function pollForToken(providerName, deviceCode, codeVerifier, extraData, options) {
   const provider = getProvider(providerName);
   if (provider.flowType !== "device_code") {
     throw new Error(`Provider ${providerName} does not support device code flow`);
   }
 
-  const result = await provider.pollToken(provider.config, deviceCode, codeVerifier, extraData);
+  const result = await provider.pollToken(provider.config, deviceCode, codeVerifier, extraData, options || {});
 
   if (result.ok) {
     // For device code flows, success is only when we have an access token
     if (result.data.access_token) {
       // Call postExchange to get additional data (copilotToken, userInfo, etc.)
+      // Thread the same options (e.g. proxyPoolId) so profile lookups share
+      // the working egress; providers that ignore it are unaffected.
       let extra = null;
       if (provider.postExchange) {
-        extra = await provider.postExchange(result.data);
+        try {
+          extra = await provider.postExchange(result.data, options || {});
+        } catch (err) {
+          // The grant succeeded but post-login exchange failed (e.g. Muse key
+          // mint). The device code is one-shot, so re-polling can never
+          // recover — surface as fatal so the client stops and shows the error.
+          console.warn(`[oauth] ${providerName} postExchange failed:`, err?.message || err);
+          return { success: false, error: "exchange_failed", errorDescription: err.message, fatal: true };
+        }
       }
       const tokens = provider.mapTokens(result.data, extra);
       // Kiro IDC/Builder-ID tokens lack profileArn; resolve it to avoid 403
@@ -206,7 +239,14 @@ export async function pollForToken(providerName, deviceCode, codeVerifier, extra
     }
   }
 
-  return { success: false, error: result.data.error, errorDescription: result.data.error_description };
+  return {
+    success: false,
+    error: result.data.error,
+    errorDescription: result.data.error_description,
+    // A provider may mark an answer as unrecoverable (e.g. the credential
+    // needed to poll at all is gone); the client stops polling on this flag.
+    ...(result.fatal ? { fatal: true } : {}),
+  };
 }
 
 // Run-once guard across the process lifetime

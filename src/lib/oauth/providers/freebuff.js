@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { FREEBUFF_CONFIG } from "../constants/oauth.js";
+import { fetchOAuthWithPool, oauthProxyPoolIdFrom } from "../oauthProxy.js";
 
 /**
  * Freebuff / Codebuff CLI login (fingerprint device-flow — NOT OAuth2):
@@ -24,24 +25,30 @@ import { FREEBUFF_CONFIG } from "../constants/oauth.js";
 // server builds loginUrl from the host it was called on — so this must stay
 // https://freebuff.com (www.codebuff.com would yield the wrong login link).
 const LOGIN_HOST = "https://freebuff.com";
+// Published CLI version whose login endpoints/handshake we mirror (freebuff
+// 0.2.34, 2026-10-22). Keep in step with the executor's FREEBUFF_CLI_VERSION.
+const FREEBUFF_CLI_VERSION = "0.2.34";
 
 const freebuff = {
   config: FREEBUFF_CONFIG,
   flowType: "device_code",
-  requestDeviceCode: async (config) => {
+  requestDeviceCode: async (config, _challenge, options = {}) => {
     const fingerprintId = crypto.randomUUID();
     const baseUrl = (config.baseUrl || LOGIN_HOST).replace(/\/$/, "");
-    const response = await fetch(
+    const response = await fetchOAuthWithPool(
       `${baseUrl}${config.loginCodePath || "/api/auth/cli/code"}`,
       {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           Accept: "application/json",
-          "User-Agent": "codebuff-cli/0.0.138",
+          "User-Agent": `codebuff-cli/${FREEBUFF_CLI_VERSION}`,
+          "x-freebuff-client": "cli",
+          "x-freebuff-client-version": FREEBUFF_CLI_VERSION,
         },
         body: JSON.stringify({ fingerprintId }),
       },
+      oauthProxyPoolIdFrom(options),
     );
     if (!response.ok) {
       const error = await response.text();
@@ -75,7 +82,7 @@ const freebuff = {
       interval: 5,
     };
   },
-  pollToken: async (config, deviceCode) => {
+  pollToken: async (config, deviceCode, _verifier, _extra, options = {}) => {
     let parsed = {};
     try {
       parsed = JSON.parse(deviceCode) || {};
@@ -93,15 +100,18 @@ const freebuff = {
     // own 5-minute deadline).
     const baseUrl = (config.baseUrl || LOGIN_HOST).replace(/\/$/, "");
     const query = new URLSearchParams({ fingerprintId, fingerprintHash, expiresAt: String(expiresAt) });
-    const response = await fetch(
+    const response = await fetchOAuthWithPool(
       `${baseUrl}${config.loginStatusPath || "/api/auth/cli/status"}?${query.toString()}`,
       {
         method: "GET",
         headers: {
           Accept: "application/json",
-          "User-Agent": "codebuff-cli/0.0.138",
+          "User-Agent": `codebuff-cli/${FREEBUFF_CLI_VERSION}`,
+          "x-freebuff-client": "cli",
+          "x-freebuff-client-version": FREEBUFF_CLI_VERSION,
         },
       },
+      oauthProxyPoolIdFrom(options),
     );
     let data;
     try {

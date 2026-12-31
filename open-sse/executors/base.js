@@ -4,6 +4,10 @@ import { proxyAwareFetch } from "../utils/proxyFetch.js";
 import { dbg } from "../utils/debugLog.js";
 import { ANTHROPIC_API_VERSION, OPENAI_COMPAT_BASE, ANTHROPIC_COMPAT_BASE } from "../providers/shared.js";
 import { resolveOpenAICompatibleApiType } from "../services/provider.js";
+import { assertNotMetadataTarget, assertPublicUrlResolved, isInternalUrl } from "../../src/shared/utils/ssrfGuard.js";
+
+// Provider ids whose base URL comes from the dashboard rather than the registry.
+const USER_SUPPLIED_ENDPOINT = /^(openai-compatible|anthropic-compatible|custom-embedding)/;
 
 /**
  * BaseExecutor - Base class for provider executors
@@ -97,11 +101,12 @@ export class BaseExecutor {
     return { status: response.status, message: bodyText || `HTTP ${response.status}` };
   }
 
-  async execute({ model, body, stream, credentials, signal, log, proxyOptions = null }) {
+  async execute({ model, body, stream, credentials, signal, log, proxyOptions = null, providerOverrides = null, directFetch = null }) {
     const fallbackCount = this.getFallbackCount();
     let lastError = null;
     let lastStatus = 0;
     const retryAttemptsByUrl = {};
+    const forceFreshSocketByUrl = {};
 
     // Merge default retry config with provider-specific config
     const retryConfig = { ...DEFAULT_RETRY_CONFIG, ...this.config.retry };
@@ -126,30 +131,82 @@ export class BaseExecutor {
 
     for (let urlIndex = 0; urlIndex < fallbackCount; urlIndex++) {
       const url = this.buildUrl(model, stream, urlIndex, credentials);
+
+      // A dashboard-saved endpoint is re-checked here, not only on save: cloud
+      // metadata stays refused, and a public hostname that now resolves to a
+      // private address (DNS rebinding, nip.io/sslip.io) is rejected. A
+      // literally-internal host is the operator's own self-hosted gateway and
+      // passes — that is the one case the guard cannot learn from the URL.
+      if (USER_SUPPLIED_ENDPOINT.test(this.provider || "")) {
+        try {
+          assertNotMetadataTarget(url);
+          if (!isInternalUrl(url)) await assertPublicUrlResolved(url);
+        } catch (error) {
+          log?.error?.("URL", `${this.provider}: ${error.message}`);
+          return {
+            response: new Response(JSON.stringify({ error: { message: error.message, type: "invalid_request_error" } }), {
+              status: HTTP_STATUS.BAD_REQUEST,
+              headers: { "Content-Type": "application/json" },
+            }),
+            url,
+            headers: {},
+            transformedBody: body,
+          };
+        }
+      }
+
       const transformedBody = this.transformRequest(model, body, stream, credentials);
       const headers = this.buildHeaders(credentials, stream, url, model, transformedBody);
+      // User per-provider override wins over registry headers (blocked names filtered at the API)
+      if (providerOverrides?.headers) Object.assign(headers, providerOverrides.headers);
 
       if (!retryAttemptsByUrl[urlIndex]) retryAttemptsByUrl[urlIndex] = 0;
+
+      // Subclass may answer locally instead of sending (e.g. a request the upstream
+      // already refused recently — same answer, zero upstream calls).
+      if (this.beforeUpstreamFetch) {
+        const local = await this.beforeUpstreamFetch(transformedBody, { model, body, stream, credentials, url });
+        if (local) return { response: local, url, headers, transformedBody };
+      }
 
       // Abort if upstream doesn't return response headers within connection timeout
       const connectCtrl = new AbortController();
       const timeoutMs = this.config?.timeoutMs || FETCH_CONNECT_TIMEOUT_MS;
-      const connectTimer = setTimeout(() => connectCtrl.abort(new Error("fetch connect timeout")), timeoutMs);
+      const connectTimer = setTimeout(() => {
+        connectCtrl.abort(new Error(`Upstream did not send response headers within ${timeoutMs} ms`));
+      }, timeoutMs);
       const mergedSignal = signal ? AbortSignal.any([signal, connectCtrl.signal]) : connectCtrl.signal;
 
       try {
         const bodyStr = JSON.stringify(transformedBody);
+        const effectiveProxyOptions = forceFreshSocketByUrl[urlIndex]
+          ? { ...(proxyOptions || {}), forceFreshSocket: true }
+          : proxyOptions;
         const response = await proxyAwareFetch(url, {
           method: "POST",
           headers,
           body: bodyStr,
-          signal: mergedSignal
-        }, proxyOptions);
+          signal: mergedSignal,
+          // Protocol adapters that need their own transport (opencode's TLS
+          // fingerprint) override the direct path; proxies still take priority.
+          ...(directFetch ? { directFetch } : {}),
+        }, effectiveProxyOptions);
         clearTimeout(connectTimer);
 
-        if (await tryRetry(urlIndex, response.status, `status ${response.status}`, response)) { urlIndex--; continue; }
+        // Subclass may veto any further retry/fallback (e.g. a per-request budget on
+        // upstream 429s), in which case this response goes back to the caller as-is.
+        const retryAllowed = this.beforeUpstreamRetry
+          ? await this.beforeUpstreamRetry(response, { model, body, credentials, urlIndex, transformedBody })
+          : true;
 
-        if (this.shouldRetry(response.status, urlIndex)) {
+        if (retryAllowed && await tryRetry(urlIndex, response.status, `status ${response.status}`, response)) {
+          // A 502 from an edge is typically a poisoned keep-alive socket — retry fresh.
+          if (response.status === HTTP_STATUS.BAD_GATEWAY) forceFreshSocketByUrl[urlIndex] = true;
+          urlIndex--;
+          continue;
+        }
+
+        if (retryAllowed && this.shouldRetry(response.status, urlIndex)) {
           log?.debug?.("RETRY", `${response.status} on ${url}, trying fallback ${urlIndex + 1}`);
           lastStatus = response.status;
           continue;
@@ -158,14 +215,20 @@ export class BaseExecutor {
         return { response, url, headers, transformedBody };
       } catch (error) {
         clearTimeout(connectTimer);
+        const isConnectTimeout = connectCtrl.signal.aborted && mergedSignal.reason === connectCtrl.signal.reason;
+        if (isConnectTimeout) error = connectCtrl.signal.reason;
         lastError = error;
-        const isConnectTimeout = connectCtrl.signal.aborted && error.name === "AbortError";
         dbg("FETCH", `${this.provider.toUpperCase()} ✖ ${error.name}: ${error.message}${isConnectTimeout ? " (connect timeout)" : ""}`);
         // Connect timeout is internal — convert to retryable network error, don't propagate AbortError
         if (error.name === "AbortError" && !isConnectTimeout) throw error;
 
-        // Map network/fetch exceptions to 502 retry config
-        if (await tryRetry(urlIndex, HTTP_STATUS.BAD_GATEWAY, `network "${error.message}"`)) { urlIndex--; continue; }
+        // Map network/fetch exceptions to 502 retry config; force a fresh socket on retry
+        // so a silently-dropped keep-alive socket is never reused from the pool.
+        if (await tryRetry(urlIndex, HTTP_STATUS.BAD_GATEWAY, `network "${error.message}"`)) {
+          forceFreshSocketByUrl[urlIndex] = true;
+          urlIndex--;
+          continue;
+        }
 
         if (urlIndex + 1 < fallbackCount) {
           log?.debug?.("RETRY", `Error on ${url}, trying fallback ${urlIndex + 1}`);

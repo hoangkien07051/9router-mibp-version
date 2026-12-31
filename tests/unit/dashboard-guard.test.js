@@ -63,6 +63,21 @@ describe("dashboard guard public LLM API access", () => {
     mocks.verifyDashboardAuthToken.mockResolvedValue(false);
   });
 
+  it("rejects API-key-only access to dashboard model probes", async () => {
+    mocks.validateApiKey.mockResolvedValue(true);
+    const response = await proxy(request("/api/models/test/completion", {
+      authorization: "Bearer valid-inference-key",
+    }));
+    expect(response.status).toBe(401);
+  });
+
+  it("allows the internal CLI token to reach dashboard model probes", async () => {
+    const response = await proxy(request("/api/models/test/completion", {
+      "x-9r-cli-token": "cli-token",
+    }));
+    expect(response).toBe(mocks.nextResponse);
+  });
+
   it("allows loopback public LLM API without API key", async () => {
     const response = await proxy(localRequest("/v1/chat/completions", { host: "localhost:20128" }));
 
@@ -130,6 +145,25 @@ describe("dashboard guard public LLM API access", () => {
 
     expect(response.status).toBe(401);
     expect(response.body.error).toBe("API key required for remote API access");
+  });
+
+  it("rejects remote /systemone rewrite without API key", async () => {
+    const response = await proxy(request("/systemone", { host: "router.example.com" }));
+
+    expect(response.status).toBe(401);
+    expect(response.body.error).toBe("API key required for remote API access");
+  });
+
+  it("allows remote /systemone rewrite with a valid API key", async () => {
+    mocks.validateApiKey.mockResolvedValue(true);
+
+    const response = await proxy(request("/systemone", {
+      host: "router.example.com",
+      authorization: "Bearer sk-valid",
+    }));
+
+    expect(response).toBe(mocks.nextResponse);
+    expect(mocks.validateApiKey).toHaveBeenCalledWith("sk-valid");
   });
 
   it("allows remote /responses rewrite with a valid API key", async () => {
